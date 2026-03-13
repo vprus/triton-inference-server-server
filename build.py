@@ -337,6 +337,48 @@ class BuildScript:
             )
             self.cmd("}" if target_platform() == "windows" else "fi")
 
+    def localclone(self, srcdir, subdir):
+        clone_dir = subdir
+        if not FLAGS.no_force_clone:
+            self.rmdir(clone_dir)
+
+        if target_platform() == "windows":
+            self.cmd(f"if (-Not (Test-Path -Path {clone_dir})) {{")
+            self.cmd(
+                f"  Copy-Item -EV Err -EA Stop -Recurse {srcdir} -Destination {subdir}"
+            )
+            self.cmd("}")
+        else:
+            self.cmd(f"if [[ ! -e {clone_dir} ]]; then")
+            self.cmd(f"  cp -r {srcdir} {subdir}")
+            self.cmd("fi")
+
+    def gitclone_url(self, repo_url, tag, subdir):
+        clone_dir = subdir
+        if not FLAGS.no_force_clone:
+            self.rmdir(clone_dir)
+
+        if target_platform() == "windows":
+            self.cmd(f"if (-Not (Test-Path -Path {clone_dir})) {{")
+        else:
+            self.cmd(f"if [[ ! -e {clone_dir} ]]; then")
+
+        if tag.startswith("pull/"):
+            self.cmd(
+                f"  git clone --recursive --depth=1 {repo_url} {subdir};",
+                check_exitcode=True,
+            )
+            self.cmd("}" if target_platform() == "windows" else "fi")
+            self.cwd(subdir)
+            self.cmd(f"git fetch origin {tag}:tritonbuildref", check_exitcode=True)
+            self.cmd("git checkout tritonbuildref", check_exitcode=True)
+        else:
+            self.cmd(
+                f"  git clone --recursive --single-branch --depth=1 -b {tag} {repo_url} {subdir};",
+                check_exitcode=True,
+            )
+            self.cmd("}" if target_platform() == "windows" else "fi")
+
 
 def cmake_core_arg(name, type, value):
     # Return cmake -D setting to set name=value for core build. Use
@@ -553,6 +595,50 @@ def cache_cmake_args(images, components, cache, install_dir):
 
 def backend_repo(be):
     return "{}_backend".format(be)
+
+
+def backend_local_path(be):
+    env_name = "TRITON_{}_BACKEND_LOCAL_PATH".format(be.upper())
+    path = os.getenv(env_name)
+    if path is None:
+        return None
+
+    resolved = os.path.abspath(os.path.expanduser(path))
+    fail_if(
+        not os.path.isdir(resolved),
+        "{} does not exist or is not a directory: {}".format(env_name, resolved),
+    )
+    return resolved
+
+
+def parse_backend_repo_overrides():
+    overrides = {}
+    for be in FLAGS.backend_repo:
+        if "=" in be:
+            parts = be.split("=", 1)
+        else:
+            parts = be.split(":", 1)
+        fail_if(
+            len(parts) != 2,
+            "--backend-repo must specify <backend-name>:<repository> or <backend-name>=<repository>",
+        )
+        log('backend "{}" using repository override "{}"'.format(parts[0], parts[1]))
+        overrides[parts[0]] = parts[1]
+    return overrides
+
+
+def backend_repo_source(be, backend_repo_overrides):
+    override = backend_repo_overrides.get(be)
+    if override is None:
+        local_path = backend_local_path(be)
+        if local_path is not None:
+            return ("local", local_path)
+        return None
+
+    resolved = os.path.abspath(os.path.expanduser(override))
+    if os.path.isdir(resolved):
+        return ("local", resolved)
+    return ("remote", override)
 
 
 def backend_cmake_args(images, components, be, install_dir, library_paths):
@@ -2079,6 +2165,7 @@ def backend_build(
     build_dir,
     install_dir,
     github_organization,
+    backend_repo_overrides,
     images,
     components,
     library_paths,
@@ -2092,7 +2179,19 @@ def backend_build(
     cmake_script.comment()
     cmake_script.mkdir(build_dir)
     cmake_script.cwd(build_dir)
-    if be == "tensorrtllm":
+    repo_source = backend_repo_source(be, backend_repo_overrides)
+    if repo_source is not None:
+        repo_source_type, repo_source_value = repo_source
+        log(
+            'backend "{}" using {} source "{}"'.format(
+                be, repo_source_type, repo_source_value
+            )
+        )
+        if repo_source_type == "local":
+            cmake_script.localclone(repo_source_value, be)
+        else:
+            cmake_script.gitclone_url(repo_source_value, tag, be)
+    elif be == "tensorrtllm":
         repository_name = "TensorRT-LLM"
         cmake_script.gitclone(repository_name, tag, be, github_organization)
     else:
@@ -2144,6 +2243,7 @@ def backend_clone(
     build_dir,
     install_dir,
     github_organization,
+    backend_repo_overrides,
 ):
     clone_script.commentln(8)
     clone_script.comment(f"'{be}' backend")
@@ -2151,7 +2251,20 @@ def backend_clone(
     clone_script.comment()
     clone_script.mkdir(build_dir)
     clone_script.cwd(build_dir)
-    clone_script.gitclone(backend_repo(be), tag, be, github_organization)
+    repo_source = backend_repo_source(be, backend_repo_overrides)
+    if repo_source is not None:
+        repo_source_type, repo_source_value = repo_source
+        log(
+            'backend "{}" using {} source "{}"'.format(
+                be, repo_source_type, repo_source_value
+            )
+        )
+        if repo_source_type == "local":
+            clone_script.localclone(repo_source_value, be)
+        else:
+            clone_script.gitclone_url(repo_source_value, tag, be)
+    else:
+        clone_script.gitclone(backend_repo(be), tag, be, github_organization)
 
     repo_target_dir = os.path.join(install_dir, "backends")
     clone_script.mkdir(repo_target_dir)
@@ -2675,6 +2788,12 @@ if __name__ == "__main__":
         help='Include specified backend in build as <backend-name>[:<repo-tag>]. If <repo-tag> starts with "pull/" then it refers to a pull-request reference, otherwise <repo-tag> indicates the git tag/branch to use for the build. If the version is non-development then the default <repo-tag> is the release branch matching the container version (e.g. version YY.MM -> branch rYY.MM); otherwise the default <repo-tag> is "main" (e.g. version YY.MMdev -> branch main).',
     )
     parser.add_argument(
+        "--backend-repo",
+        action="append",
+        required=False,
+        help='Override the source repository for a backend as <backend-name>:<repository> or <backend-name>=<repository>. <repository> may be a local directory or a full git repository URL. This overrides only the specified backend and leaves other Triton repos unchanged.',
+    )
+    parser.add_argument(
         "--repo-tag",
         action="append",
         required=False,
@@ -2820,6 +2939,8 @@ if __name__ == "__main__":
         FLAGS.override_backend_cmake_arg = []
     if FLAGS.extra_backend_cmake_arg is None:
         FLAGS.extra_backend_cmake_arg = []
+    if FLAGS.backend_repo is None:
+        FLAGS.backend_repo = []
     if FLAGS.build_secret is None:
         FLAGS.build_secret = []
 
@@ -2914,6 +3035,8 @@ if __name__ == "__main__":
                 )
             )
             backends["python"] = backends["vllm"]
+
+    backend_repo_overrides = parse_backend_repo_overrides()
 
     secrets = dict(getattr(FLAGS, "build_secret", []))
     if secrets:
@@ -3111,6 +3234,7 @@ if __name__ == "__main__":
                     script_build_dir,
                     script_install_dir,
                     github_organization,
+                    backend_repo_overrides,
                 )
             else:
                 backend_build(
@@ -3120,6 +3244,7 @@ if __name__ == "__main__":
                     script_build_dir,
                     script_install_dir,
                     github_organization,
+                    backend_repo_overrides,
                     images,
                     components,
                     library_paths,
